@@ -5,6 +5,7 @@ from unittest import mock
 
 import numpy as np
 
+from opendbc.can import CANPacker
 from opendbc.can.parser import CANParser
 from opendbc.car import DT_CTRL, Bus, gen_empty_fingerprint, rate_limit, structs
 from opendbc.car.car_helpers import interfaces
@@ -13,11 +14,12 @@ from opendbc.car.extra_cars import CAR as EXTRA
 from opendbc.car.fw_versions import match_fw_to_car
 from opendbc.car.honda import interface as honda_interface
 from opendbc.car.honda.fingerprints import FW_VERSIONS
+from opendbc.car.honda import hondacan
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.interface import clarity_stock_eps
 from opendbc.car.honda.tests.clarity_eps_profiles import COMBINATION_METER_FW, LEGACY_SOURCE, MOD_2X, MOD_3X, PROFILES, STOCK, \
                                                          legacy_eps_profile
-from opendbc.car.honda.values import CAR, DBC, FW_QUERY_CONFIG, CarControllerParams, HondaFlags
+from opendbc.car.honda.values import CAR, DBC, FW_QUERY_CONFIG, CarControllerParams, HondaFlags, HondaSafetyFlags
 from opendbc.car.interfaces import get_torque_params
 
 Ecu = structs.CarParams.Ecu
@@ -180,3 +182,86 @@ class TestHondaClarityEps(unittest.TestCase):
     assert max(abs(d) for d in diffs) <= 1
     assert {round(d) for d in diffs[-20:]} == {0} and steering["STEER_TORQUE"] == 0
     assert STOCK.apply_torque(-1.3) == 2560 and -1.3 in targets
+
+
+def nidec_params(car):
+  fingerprint = gen_empty_fingerprint()
+  fingerprint[0] = {0x184: 8, 0x1A3: 8} if car == CAR.HONDA_CLARITY else {}
+  return interfaces[car].get_params(car, fingerprint, clarity_fw() if car == CAR.HONDA_CLARITY else [], False, False, False)
+
+
+class TestHondaClarityHybrid(unittest.TestCase):
+  def car_state(self, car, frames):
+    CP = nidec_params(car)
+    CI = interfaces[car](CP)
+    packer = CANPacker(DBC[car][Bus.pt])
+    CAN = CanBus(CP)
+    msgs = [packer.make_can_msg(name, CAN.camera if name == "BRAKE_COMMAND" else CAN.pt, values) for name, values in frames]
+    CI.update([])  # parsers register messages lazily on first access
+    return CI.update([(10_000_000, msgs)])
+
+  def test_brake_hold_source(self):
+    for car, expected in ((CAR.HONDA_CLARITY, (True, False)), (CAR.HONDA_CIVIC, (False, True))):
+      with self.subTest(car=car):
+        hybrid = self.car_state(car, [("BRAKE_HOLD_HYBRID_ALT", {"BRAKE_HOLD_ACTIVE": 1})]).brakeHoldActive
+        vsa = self.car_state(car, [("VSA_STATUS", {"BRAKE_HOLD_ACTIVE": 1})]).brakeHoldActive
+        assert (hybrid, vsa) == expected
+
+  def test_stock_aeb_source(self):
+    cases = (({"AEB_REQ_1": 1, "COMPUTER_BRAKE_HYBRID": 100}, (True, False)),
+             ({"AEB_REQ_1": 1, "COMPUTER_BRAKE": 100}, (True, True)),
+             ({"AEB_REQ_1": 1}, (False, False)),
+             ({"COMPUTER_BRAKE_HYBRID": 100, "COMPUTER_BRAKE": 100}, (False, False)))
+    for values, expected in cases:
+      with self.subTest(values=values):
+        got = tuple(self.car_state(car, [("BRAKE_COMMAND", values)]).stockAeb for car in (CAR.HONDA_CLARITY, CAR.HONDA_CIVIC))
+        assert got == expected
+
+  def test_brake_command_layout(self):
+    # bit positions computed by hand from the DBC: COMPUTER_BRAKE 7|10@0, BRAKE_PUMP_REQUEST 8|1,
+    # BRAKE_PUMP_REQUEST_HYBRID 11|1, COMPUTER_BRAKE_HYBRID 55|10@0
+    packer = CANPacker(DBC[CAR.HONDA_CLARITY][Bus.pt])
+    CAN = CanBus(nidec_params(CAR.HONDA_CLARITY))
+    stock = {"CHIME": 0}
+    for hybrid in (False, True):
+      for brake, pump in ((0, False), (1, True), (200, True), (255, False)):
+        with self.subTest(hybrid=hybrid, brake=brake, pump=pump):
+          d = hondacan.create_brake_command(packer, CAN, brake, pump, True, False, False, stock, hybrid)[1]
+          standard = ((d[0] << 2) | (d[1] >> 6), d[1] & 0x1)
+          hybrid_fields = ((d[6] << 2) | (d[7] >> 6), (d[1] >> 3) & 0x1)
+          assert (hybrid_fields if hybrid else standard) == (brake, pump)
+          assert (standard if hybrid else hybrid_fields) == (0, 0)
+          assert ((d[2] >> 0) & 1, (d[4] >> 7) & 1) == (int(brake > 0), int(brake > 0))  # COMPUTER_BRAKE_REQUEST, BRAKE_LIGHTS
+
+  def test_controller_brakes_with_hybrid_layout(self):
+    for car in (CAR.HONDA_CLARITY, CAR.HONDA_CIVIC):
+      with self.subTest(car=car):
+        CP = nidec_params(car)
+        CI = interfaces[car](CP)
+        parser = CANParser(DBC[car][Bus.pt], [], CanBus(CP).pt)
+        brake = parser.vl["BRAKE_COMMAND"]
+        seen = []
+        for frame in range(100):
+          CC = structs.CarControl()
+          CC.enabled = CC.longActive = True
+          CC.actuators.accel = -3.0
+          CI.update([])
+          _, can_sends = CI.apply(CC.as_reader(), frame * 10_000_000)
+          if 0x1FA in parser.update([(frame * 10_000_000, can_sends)]):
+            seen.append((brake["COMPUTER_BRAKE"], brake["COMPUTER_BRAKE_HYBRID"], brake["BRAKE_PUMP_REQUEST"],
+                         brake["BRAKE_PUMP_REQUEST_HYBRID"]))
+        assert len(seen) == 50
+        applied = [s for s in seen if max(s[:2]) > 0]
+        assert len(applied) > 0
+        if car == CAR.HONDA_CLARITY:
+          assert all(s[0] == 0 and s[2] == 0 and s[3] == 1 for s in applied)
+        else:
+          assert all(s[1] == 0 and s[3] == 0 for s in applied)
+
+  def test_release_requires_hybrid_brake_safety(self):
+    # Nidec safety limits COMPUTER_BRAKE (bytes 0-1) while the Clarity brakes through COMPUTER_BRAKE_HYBRID (bytes 6-7),
+    # so the port must stay passive until the safety mode enforces the hybrid layout (Clarity 1.0 upgrade plan, T020-T022)
+    hybrid_flag = getattr(HondaSafetyFlags, "NIDEC_HYBRID_BRAKE", 0)
+    with mock.patch.object(honda_interface, "CLARITY_PASSIVE", False):
+      param = clarity_params(clarity_fw()).safetyConfigs[0].safetyParam
+    assert honda_interface.CLARITY_PASSIVE or (hybrid_flag and param & hybrid_flag)

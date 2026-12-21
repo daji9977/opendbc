@@ -94,6 +94,7 @@ class CarController(CarControllerBase):
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
+    self.hybrid_brake = CP.carFingerprint == CAR.HONDA_CLARITY
 
     self.braking = False
     self.brake_steady = 0.
@@ -206,10 +207,13 @@ class CarController(CarControllerBase):
           apply_brake = np.clip(self.brake_last - wind_brake, 0.0, 1.0)
           apply_brake = int(np.clip(apply_brake * self.params.NIDEC_BRAKE_MAX, 0, self.params.NIDEC_BRAKE_MAX - 1))
           pump_on, self.last_pump_ts = brake_pump_hysteresis(apply_brake, self.apply_brake_last, self.last_pump_ts, ts)
+          if self.hybrid_brake:
+            # the Clarity 0.10.2 fork held the hybrid pump request for the whole brake application
+            pump_on = apply_brake > 0
 
           pcm_override = True
           can_sends.append(hondacan.create_brake_command(self.packer, self.CAN, apply_brake, pump_on,
-                                                         pcm_override, pcm_cancel_cmd, alert_fcw, CS.stock_brake))
+                                                         pcm_override, pcm_cancel_cmd, alert_fcw, CS.stock_brake, self.hybrid_brake))
           self.apply_brake_last = apply_brake
           self.brake = apply_brake / self.params.NIDEC_BRAKE_MAX
 

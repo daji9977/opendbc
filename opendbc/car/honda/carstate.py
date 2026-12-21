@@ -147,7 +147,11 @@ class CarState(CarStateBase):
 
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(
       250, cp.vl["SCM_FEEDBACK"]["LEFT_BLINKER"], cp.vl["SCM_FEEDBACK"]["RIGHT_BLINKER"])
-    ret.brakeHoldActive = cp.vl["VSA_STATUS"]["BRAKE_HOLD_ACTIVE"] == 1
+    if self.CP.carFingerprint == CAR.HONDA_CLARITY:
+      # Clarity reports brake hold on 0x223; VSA_STATUS.BRAKE_HOLD_ACTIVE never sets on this car
+      ret.brakeHoldActive = cp.vl["BRAKE_HOLD_HYBRID_ALT"]["BRAKE_HOLD_ACTIVE"] == 1
+    else:
+      ret.brakeHoldActive = cp.vl["VSA_STATUS"]["BRAKE_HOLD_ACTIVE"] == 1
     ret.parkingBrake = bool(cp.vl[self.car_state_scm_msg]["PARKING_BRAKE_ON"])
 
     if self.CP.transmissionType == TransmissionType.manual:
@@ -201,7 +205,11 @@ class CarState(CarStateBase):
       if not (self.CP.flags & HondaFlags.BOSCH_RADARLESS):
         ret.stockAeb = (not self.CP.openpilotLongitudinalControl) and bool(cp.vl["ACC_CONTROL"]["AEB_STATUS"] and cp.vl["ACC_CONTROL"]["ACCEL_COMMAND"] < -1e-5)
     else:
-      ret.stockAeb = bool(cp_cam.vl["BRAKE_COMMAND"]["AEB_REQ_1"] and cp_cam.vl["BRAKE_COMMAND"]["COMPUTER_BRAKE"] > 1e-5)
+      stock_brake = cp_cam.vl["BRAKE_COMMAND"]["COMPUTER_BRAKE"]
+      if self.CP.carFingerprint == CAR.HONDA_CLARITY:
+        # hybrid Nidec brake layout; either field counts until stock AEB is observed on this car
+        stock_brake = max(stock_brake, cp_cam.vl["BRAKE_COMMAND"]["COMPUTER_BRAKE_HYBRID"])
+      ret.stockAeb = bool(cp_cam.vl["BRAKE_COMMAND"]["AEB_REQ_1"] and stock_brake > 1e-5)
 
     self.acc_hud = False
     self.lkas_hud = False

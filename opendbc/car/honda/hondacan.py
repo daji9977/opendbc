@@ -45,7 +45,7 @@ class CanBus(CanBusBase):
     return self.offset
 
 
-def create_brake_command(packer, CAN, apply_brake, pump_on, pcm_override, pcm_cancel_cmd, fcw, stock_brake):
+def create_brake_command(packer, CAN, apply_brake, pump_on, pcm_override, pcm_cancel_cmd, fcw, stock_brake, hybrid_layout=False):
   # TODO: do we loose pressure if we keep pump off for long?
   brakelights = apply_brake > 0
   brake_rq = apply_brake > 0
@@ -66,6 +66,10 @@ def create_brake_command(packer, CAN, apply_brake, pump_on, pcm_override, pcm_ca
     "AEB_REQ_2": 0,
     "AEB_STATUS": 0,
   }
+  if hybrid_layout:
+    # the hybrid Nidec EBCM reads the hybrid fields, keep the standard ones zero
+    values.update({"COMPUTER_BRAKE": 0, "BRAKE_PUMP_REQUEST": 0,
+                   "COMPUTER_BRAKE_HYBRID": apply_brake, "BRAKE_PUMP_REQUEST_HYBRID": pump_on})
   return packer.make_can_msg("BRAKE_COMMAND", CAN.pt, values)
 
 
