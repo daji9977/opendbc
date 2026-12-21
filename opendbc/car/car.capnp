@@ -205,6 +205,10 @@ struct CarState {
   blockPcmEnable @60 :Bool;  # whether to allow PCM to enable this frame
   carNotReady @61 :Bool;  # car is transiently refusing engagement, used to prevent a fault if engaged
 
+  # Honda Clarity Pass Mode (fork-specific, append-only ordinals; old fork logs used passMode @61)
+  passMode @62 :Bool;       # driver requested manual longitudinal control, PCM cancel pending or confirmed
+  passModeFault @63 :Bool;  # Pass Mode handover failed or became inconsistent, fail closed
+
   # cruise state
   cruiseState @10 :CruiseState;
 
