@@ -414,6 +414,17 @@ class CAR(Platforms):
     radar_dbc_dict('honda_civic_touring_2016_can_generated'),
     flags=HondaFlags.HAS_ALL_DOOR_STATES
   )
+  HONDA_CLARITY = HondaNidecPlatformConfig(
+    [],  # community fork port, documented in extra_cars.py
+    CarSpecs(wheelbase=2.75, centerToFrontRatio=0.4, steerRatio=16.50),
+    radar_dbc_dict('honda_clarity_hybrid_2018_can_generated'),
+    flags=HondaFlags.HAS_ALL_DOOR_STATES,
+  )
+
+
+# Honda Clarity stays passive until its qualification gates pass: a replayed Clarity route, independent
+# safety review and an isolated bench (see the Clarity 1.0 upgrade plan). Only a stock EPS can be released.
+CLARITY_PASSIVE = True
 
 
 DBC = CAR.create_dbc_map()

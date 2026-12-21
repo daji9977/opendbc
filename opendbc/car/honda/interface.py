@@ -4,13 +4,23 @@ from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags
+from opendbc.car.honda.fingerprints import FW_VERSIONS
+from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, CLARITY_PASSIVE
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
 from opendbc.car.interfaces import CarInterfaceBase
 
 TransmissionType = structs.CarParams.TransmissionType
+Ecu = structs.CarParams.Ecu
+
+CLARITY_STOCK_EPS_FW = FW_VERSIONS[CAR.HONDA_CLARITY][(Ecu.eps, 0x18da30f1, None)]
+
+
+def clarity_stock_eps(car_fw: list[structs.CarParams.CarFw]) -> bool:
+  # A platform match alone does not prove a stock rack: modified (2x/3x), missing or unknown EPS firmware is not stock
+  eps = [fw.fwVersion for fw in car_fw if fw.ecu == "eps" and not fw.logging]
+  return len(eps) > 0 and all(version in CLARITY_STOCK_EPS_FW for version in eps)
 
 
 class CarInterface(CarInterfaceBase):
@@ -94,6 +104,9 @@ class CarInterface(CarInterfaceBase):
       if fw.ecu == "eps" and b"," in fw.fwVersion:
         ret.dashcamOnly = True
 
+    if candidate == CAR.HONDA_CLARITY and (CLARITY_PASSIVE or not clarity_stock_eps(car_fw)):
+      ret.dashcamOnly = True
+
     if candidate == CAR.HONDA_CIVIC:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[1.1], [0.33]]
 
@@ -169,6 +182,10 @@ class CarInterface(CarInterfaceBase):
         # When using stock ACC, the radar intercepts and filters steering commands the EPS would otherwise accept
         ret.minSteerSpeed = 70. * CV.KPH_TO_MS
 
+    elif candidate == CAR.HONDA_CLARITY:
+      # stock EPS tune from the 0.10.2 fork; the stock rack maps linearly onto STEER_MAX 2560
+      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.8], [0.24]]
+
     else:
       ret.steerActuatorDelay = 0.15
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
@@ -196,7 +213,7 @@ class CarInterface(CarInterfaceBase):
     # min speed to enable ACC. if car can do stop and go, then set enabling speed
     # to a negative value, so it won't matter. Otherwise, add 0.5 mph margin to not
     # conflict with PCM acc
-    ret.autoResumeSng = bool(ret.flags & HondaFlags.BOSCH) or candidate == CAR.HONDA_CIVIC
+    ret.autoResumeSng = bool(ret.flags & HondaFlags.BOSCH) or candidate in (CAR.HONDA_CIVIC, CAR.HONDA_CLARITY)
     if ret.autoResumeSng:
       ret.minEnableSpeed = -1.
     elif candidate == CAR.HONDA_ODYSSEY_TWN:
