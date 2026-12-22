@@ -325,6 +325,7 @@ typedef struct {
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;
+  bool honda_regen_selected;  // hybrid Nidec: the driver selected a regen level
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
 
@@ -360,6 +361,7 @@ typedef struct {
   bool honda_bosch_long;
   bool honda_bosch_radarless;
   bool honda_bosch_canfd;
+  bool honda_nidec_hybrid;
   HondaHw honda_hw;
 
   bool hyundai_ev_gas_signal;

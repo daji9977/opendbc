@@ -324,6 +324,88 @@ class TestHondaNidecPcmAltSafety(TestHondaNidecPcmSafety):
     return self.packer.make_can_msg_safety("SCM_BUTTONS", bus, values)
 
 
+class TestHondaNidecClaritySafety(TestHondaNidecPcmSafety):
+  """
+    Covers the Honda Nidec safety mode on the hybrid Clarity: hybrid brake layout, and no openpilot longitudinal
+    while the driver selects a regen level or the PCM is off (Pass Mode), with steering unaffected
+  """
+  DBC = "honda_clarity_hybrid_2018_can_generated"
+
+  SAFETY_PARAM = HondaSafetyFlags.NIDEC_HYBRID
+
+  def _send_brake_msg(self, brake, aeb_req=0, bus=0):
+    values = {"COMPUTER_BRAKE_HYBRID": brake, "AEB_REQ_1": aeb_req}
+    return self.packer.make_can_msg_safety("BRAKE_COMMAND", bus, values)
+
+  def _regen_msg(self, stage):
+    return self.packer.make_can_msg_safety("GEARBOX_AUTO", self.PT_BUS, {"REGEN_STAGE_SELECTION": stage})
+
+  def _set_long_state(self, cruise, regen):
+    self._rx(self._pcm_status_msg(cruise))
+    self._rx(self._regen_msg(regen))
+
+  def test_acc_hud_safety_check(self):
+    for cruise, regen in ((True, 0), (False, 0), (True, 3)):
+      self._set_long_state(cruise, regen)
+      for controls_allowed in (True, False):
+        self.safety.set_controls_allowed(controls_allowed)
+        for pcm_gas in range(0, 255, 7):
+          for pcm_speed in range(0, 100, 9):
+            allowed = controls_allowed and cruise and not regen
+            send = (allowed and pcm_gas <= self.MAX_GAS) or (pcm_gas == 0 and pcm_speed == 0)
+            self.assertEqual(send, self._tx(self._send_acc_hud_msg(pcm_gas, pcm_speed)), (cruise, regen, pcm_gas, pcm_speed))
+
+  def test_brake_safety_check(self):
+    for cruise, regen in ((True, 0), (False, 0), (True, 1)):
+      self._set_long_state(cruise, regen)
+      for fwd_brake in (False, True):
+        self.safety.set_honda_fwd_brake(fwd_brake)
+        for brake in range(0, self.MAX_BRAKE + 10, 3):
+          for controls_allowed in (True, False):
+            self.safety.set_controls_allowed(controls_allowed)
+            if fwd_brake:
+              send = False
+            elif controls_allowed and cruise and not regen:
+              send = self.MAX_BRAKE >= brake >= 0
+            else:
+              send = brake == 0
+            self.assertEqual(send, self._tx(self._send_brake_msg(brake)), (cruise, regen, fwd_brake, brake))
+
+  def test_honda_fwd_brake_latching(self):
+    self._set_long_state(True, 0)
+    super().test_honda_fwd_brake_latching()
+
+  def test_standard_brake_field_rejected(self):
+    self._set_long_state(True, 0)
+    self.safety.set_controls_allowed(True)
+    for computer_brake in (1, 100):
+      msg = self.packer.make_can_msg_safety("BRAKE_COMMAND", self.PT_BUS, {"COMPUTER_BRAKE": computer_brake})
+      self.assertFalse(self._tx(msg))
+    self.assertTrue(self._tx(self._send_brake_msg(100)))
+
+  def test_pass_mode_keeps_steering(self):
+    # the regen selection and PCM drop of a handover block longitudinal only, never controls or steering
+    for cruise, regen in ((True, 2), (False, 2), (False, 0)):
+      self._set_long_state(False, 0)
+      self._set_long_state(True, 0)
+      self.assertTrue(self.safety.get_controls_allowed())
+      self._set_long_state(cruise, regen)
+      self.assertTrue(self.safety.get_controls_allowed())
+      self.assertTrue(self._tx(self._send_steer_msg(0x1000)))
+      self.assertFalse(self._tx(self._send_brake_msg(50)))
+      self.assertFalse(self._tx(self._send_acc_hud_msg(100, 20)))
+      self.assertTrue(self._tx(self._send_brake_msg(0)) and self._tx(self._send_acc_hud_msg(0, 0)))
+      self._rx(self._user_brake_msg(True))
+      self.assertFalse(self.safety.get_controls_allowed())  # the driver's brake still ends everything
+      self._rx(self._user_brake_msg(False))
+
+  def test_regen_ignored_off_pt_bus(self):
+    self._set_long_state(True, 0)
+    self.safety.set_controls_allowed(True)
+    self._rx(self.packer.make_can_msg_safety("GEARBOX_AUTO", 2, {"REGEN_STAGE_SELECTION": 4}))
+    self.assertTrue(self._tx(self._send_brake_msg(50)))
+
+
 # ********************* Honda Bosch **********************
 
 
