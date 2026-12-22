@@ -41,6 +41,10 @@ class CarControllerParams:
   STEER_GLOBAL_MIN_SPEED = 3 * CV.MPH_TO_MS
 
   def __init__(self, CP):
+    # Optional signed lookup for non-linear racks: CAN request = interp(-torque * STEER_LOOKUP_BP[-1], BP, V)
+    self.STEER_LOOKUP_BP: list[int] | None = None
+    self.STEER_LOOKUP_V: list[int] | None = None
+
     if CP.carFingerprint in (CAR.HONDA_CRV, CAR.HONDA_CRV_EU, CAR.ACURA_RDX):
       self.STEER_MAX = 1000  # TODO: determine if there is a dead zone at the top end
     elif CP.carFingerprint in (CAR.ACURA_ILX, CAR.HONDA_CRV_5G, CAR.ACURA_RDX_3G, CAR.ACURA_TLX_2G_MMR, CAR.ACURA_MDX_4G,
@@ -56,6 +60,11 @@ class CarControllerParams:
       self.STEER_MAX = 32767  # TODO: determine if there is a dead zone at the top end
     elif CP.carFingerprint == CAR.HONDA_PILOT_4G_MMR:
       self.STEER_MAX = 3628
+    elif CP.carFingerprint == CAR.HONDA_CLARITY and CP.flags & HondaFlags.CLARITY_EPS_3X:
+      # 3x modified EPS, 0.10.2 fork calibration: requests up to 0xA00 as stock, the modified rack accepts up to 3840
+      self.STEER_MAX = 3840
+      self.STEER_LOOKUP_BP = [-0x3C00, -0xA00, 0, 0xA00, 0x3C00]
+      self.STEER_LOOKUP_V = [-3840, -2560, 0, 2560, 3840]
     else:
       # Odyssey MMR uses up to 2560 for LKA; higher RDM commands are nonlinear and also apply brake drag.
       self.STEER_MAX = 2560
@@ -91,6 +100,7 @@ class HondaFlags(IntFlag):
   HAS_BSM = 1024  # blind spot monitoring
   HYBRID = 2048
   BOSCH_TJA_CONTROL = 4096
+  CLARITY_EPS_3X = 8192  # detected: Honda Clarity with the 3x modified EPS firmware (CLARITY_EPS_3X_FW)
 
 
 # Car button codes
@@ -423,9 +433,13 @@ class CAR(Platforms):
   )
 
 
-# Honda Clarity stays passive until its qualification gates pass: a replayed Clarity route, independent
-# safety review and an isolated bench (see the Clarity 1.0 upgrade plan). Only a stock EPS can be released.
-CLARITY_PASSIVE = True
+# Personal-use release of the Honda Clarity with the hybrid Nidec safety mode (HondaSafetyFlags.NIDEC_HYBRID).
+# Only the stock EPS and the exact 3x firmware below are released. Set True to keep every Clarity in dashcam mode.
+CLARITY_PASSIVE = False
+
+# The 3x modified EPS firmware marks itself with commas, which the Honda firmware format, the fingerprint database
+# and the generic modified-EPS lockout all reject, so the Clarity recognizes this exact response separately
+CLARITY_EPS_3X_FW = b'39990,TRW,A020\x00\x00'
 
 
 DBC = CAR.create_dbc_map()

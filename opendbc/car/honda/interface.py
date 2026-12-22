@@ -5,7 +5,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.fingerprints import FW_VERSIONS
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, CLARITY_PASSIVE
+from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, CLARITY_PASSIVE, CLARITY_EPS_3X_FW
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
@@ -21,6 +21,12 @@ def clarity_stock_eps(car_fw: list[structs.CarParams.CarFw]) -> bool:
   # A platform match alone does not prove a stock rack: modified (2x/3x), missing or unknown EPS firmware is not stock
   eps = [fw.fwVersion for fw in car_fw if fw.ecu == "eps" and not fw.logging]
   return len(eps) > 0 and all(version in CLARITY_STOCK_EPS_FW for version in eps)
+
+
+def clarity_eps_3x(car_fw: list[structs.CarParams.CarFw]) -> bool:
+  # Every queried EPS response must be exactly the 3x firmware (the rack answers on more than one bus)
+  eps = [fw.fwVersion for fw in car_fw if fw.ecu == "eps" and not fw.logging]
+  return len(eps) > 0 and all(version == CLARITY_EPS_3X_FW for version in eps)
 
 
 class CarInterface(CarInterfaceBase):
@@ -99,13 +105,17 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalTuning.kiBP = [0., 5., 35.]
       ret.longitudinalTuning.kiV = [1.2, 0.8, 0.5]
 
-    # Disable control if EPS mod detected
+    # Disable control if EPS mod detected, except the Honda Clarity 3x firmware, which has its own calibration
+    clarity_3x = candidate == CAR.HONDA_CLARITY and clarity_eps_3x(car_fw)
     for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
+      if fw.ecu == "eps" and b"," in fw.fwVersion and not (clarity_3x and fw.fwVersion == CLARITY_EPS_3X_FW):
         ret.dashcamOnly = True
 
-    if candidate == CAR.HONDA_CLARITY and (CLARITY_PASSIVE or not clarity_stock_eps(car_fw)):
-      ret.dashcamOnly = True
+    if candidate == CAR.HONDA_CLARITY:
+      if clarity_3x:
+        ret.flags |= HondaFlags.CLARITY_EPS_3X.value
+      if CLARITY_PASSIVE or not (clarity_3x or clarity_stock_eps(car_fw)):
+        ret.dashcamOnly = True
 
     if candidate == CAR.HONDA_CIVIC:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[1.1], [0.33]]
@@ -183,8 +193,12 @@ class CarInterface(CarInterfaceBase):
         ret.minSteerSpeed = 70. * CV.KPH_TO_MS
 
     elif candidate == CAR.HONDA_CLARITY:
-      # stock EPS tune from the 0.10.2 fork; the stock rack maps linearly onto STEER_MAX 2560
-      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.8], [0.24]]
+      if ret.flags & HondaFlags.CLARITY_EPS_3X:
+        # 3x modified EPS tune from the 0.10.2 fork, paired with its request lookup in CarControllerParams
+        ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.1575], [0.05175]]
+      else:
+        # stock EPS tune from the 0.10.2 fork; the stock rack maps linearly onto STEER_MAX 2560
+        ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[0.8], [0.24]]
 
     else:
       ret.steerActuatorDelay = 0.15

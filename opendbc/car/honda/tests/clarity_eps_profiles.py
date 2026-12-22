@@ -1,9 +1,9 @@
-"""Offline reference for the 0.10.2-based Honda Clarity fork's EPS calibration. Not used for control.
+"""Reference for the 0.10.2-based Honda Clarity fork's EPS calibration, copied from its source as a test oracle.
 
-Modified racks (2x/3x) are passive in this port. Their nonlinear torque maps cannot be expressed by the scalar
-CarControllerParams.STEER_MAX, so they are kept here only to compare behavior and classify recorded firmware.
-Copied from honda/interface.py (HONDA_CLARITY branch), honda/values.py (CarControllerParams lookup),
-honda/carcontroller.py (torque conversion) and honda/fingerprints.py at LEGACY_SOURCE.
+The stock and 3x profiles are live: honda/interface.py and honda/values.py reimplement them and the tests compare the
+packed requests against this copy. The 2x rack stays in dashcam mode. Copied from honda/interface.py (HONDA_CLARITY
+branch), honda/values.py (CarControllerParams lookup), honda/carcontroller.py (torque conversion) and
+honda/fingerprints.py at LEGACY_SOURCE.
 """
 from dataclasses import dataclass
 
