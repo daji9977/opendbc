@@ -17,6 +17,7 @@ from opendbc.car.honda.fingerprints import FW_VERSIONS
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.interface import clarity_stock_eps
+from opendbc.car.honda.pass_mode import CANCEL_ACK_TIMEOUT_NS, ENGAGE_INTENT_WINDOW_NS, HANDOVER_WINDOW_NS, PassMode, PassModeState
 from opendbc.car.honda.tests.clarity_eps_profiles import COMBINATION_METER_FW, LEGACY_SOURCE, MOD_2X, MOD_3X, PROFILES, STOCK, \
                                                          legacy_eps_profile
 from opendbc.car.honda.values import CAR, DBC, FW_QUERY_CONFIG, CarControllerParams, HondaFlags, HondaSafetyFlags
@@ -265,3 +266,180 @@ class TestHondaClarityHybrid(unittest.TestCase):
     with mock.patch.object(honda_interface, "CLARITY_PASSIVE", False):
       param = clarity_params(clarity_fw()).safetyConfigs[0].safetyParam
     assert honda_interface.CLARITY_PASSIVE or (hybrid_flag and param & hybrid_flag)
+
+
+ButtonType = structs.CarState.ButtonEvent.Type
+MS = 1_000_000
+
+
+class PassModeSim:
+  def __init__(self):
+    self.pm = PassMode()
+    self.t = 0
+
+  def step(self, dt_ms=10, regen_rise=False, enabled=True, controls_allowed=True, pcm=True, available=True, brake=False,
+           can_valid=True, buttons=()):
+    self.t += dt_ms * MS
+    self.pm.observe(regen_rise, self.t)
+    CS = structs.CarState()
+    CS.cruiseState.enabled, CS.cruiseState.available, CS.brakePressed, CS.canValid = pcm, available, brake, can_valid
+    CS.buttonEvents = [structs.CarState.ButtonEvent(type=t, pressed=p) for t, p in buttons]
+    self.pm.finalize(CS, enabled, controls_allowed)
+    assert CS.passMode == (self.pm.state in (S.ATTRIBUTING, S.PENDING, S.CONFIRMED)) and CS.passModeFault == (self.pm.state == S.FAULT)
+    return self.pm.state
+
+  def engaged(self, n=5):
+    for _ in range(n):
+      self.step()
+    return self
+
+  def confirmed(self):
+    self.engaged()
+    assert self.step(regen_rise=True) == S.PENDING
+    assert self.step(pcm=False) == S.CONFIRMED
+    return self
+
+
+S = PassModeState
+
+
+class TestClarityPassModeTransitions(unittest.TestCase):
+  def test_no_activation_without_authorized_session(self):
+    sim = PassModeSim()
+    assert sim.step(pcm=False, regen_rise=True) == S.OFF  # first sample seeds, no synthesized edge
+    for kwargs in ({"enabled": False}, {"controls_allowed": False}):
+      assert sim.step(regen_rise=True, **kwargs) == S.OFF
+      assert sim.step(buttons=[(ButtonType.lkas, True)], **kwargs) == S.OFF
+
+  def test_paddle_then_pcm_drop(self):
+    sim = PassModeSim().engaged()
+    assert sim.step(regen_rise=True) == S.PENDING and sim.pm.cancel_request
+    assert sim.step(pcm=False) == S.CONFIRMED and not sim.pm.cancel_request
+
+  def test_paddle_and_pcm_drop_same_sample(self):
+    sim = PassModeSim().engaged()
+    assert sim.step(regen_rise=True, pcm=False) == S.CONFIRMED and not sim.pm.cancel_request
+
+  def test_pcm_drop_observed_before_paddle(self):
+    # owner route: the PCM drop was seen one sample before the 50 Hz regen stage rise
+    sim = PassModeSim().engaged()
+    assert sim.step(pcm=False) == S.ATTRIBUTING
+    assert sim.step(pcm=False, regen_rise=True) == S.CONFIRMED
+
+    sim = PassModeSim().engaged()
+    assert sim.step(pcm=False) == S.ATTRIBUTING
+    for _ in range(int(HANDOVER_WINDOW_NS / MS / 10) - 1):
+      assert sim.step(pcm=False) == S.ATTRIBUTING
+    assert sim.step(pcm=False) == S.ATTRIBUTING
+    assert sim.step(pcm=False) == S.OFF  # unrelated PCM loss, stock handling resumes
+    assert sim.step(pcm=False, regen_rise=True) == S.OFF  # a stale drop is never adopted
+
+  def test_lkas_activate_only(self):
+    sim = PassModeSim().engaged()
+    assert sim.step(buttons=[(ButtonType.lkas, True)]) == S.PENDING
+    assert sim.step(buttons=[(ButtonType.lkas, False)]) == S.PENDING
+    assert sim.step(pcm=False) == S.CONFIRMED
+    for pressed in (True, False, True, False):
+      assert sim.step(pcm=False, buttons=[(ButtonType.lkas, pressed)]) == S.CONFIRMED
+      assert sim.step(pcm=False, regen_rise=True) == S.CONFIRMED
+
+  def test_cancel_not_acknowledged_faults(self):
+    sim = PassModeSim().engaged()
+    assert sim.step(regen_rise=True) == S.PENDING
+    for _ in range(int(CANCEL_ACK_TIMEOUT_NS / MS / 10)):
+      assert sim.step() == S.PENDING and sim.pm.cancel_request
+    assert sim.step() == S.FAULT and not sim.pm.cancel_request
+    assert sim.step(pcm=False) == S.FAULT  # stays failed while openpilot is still engaged
+    assert sim.step(enabled=False) == S.FAULT  # and while the PCM is still on
+    assert sim.step(enabled=False, pcm=False) == S.OFF
+
+  def test_driver_engagement_exits(self):
+    for button in (ButtonType.decelCruise, ButtonType.accelCruise):
+      sim = PassModeSim().confirmed()
+      assert sim.step(pcm=False, buttons=[(button, True)]) == S.CONFIRMED
+      assert sim.step(dt_ms=150, pcm=False, buttons=[(button, False)]) == S.CONFIRMED
+      assert sim.step(dt_ms=80) == S.OFF and not sim.pm.cancel_request
+      assert sim.step() == S.OFF  # no inherited hold or cancel on the next valid engagement
+
+  def test_unattributed_pcm_engagement_faults(self):
+    sim = PassModeSim().confirmed()
+    assert sim.step() == S.FAULT  # uncommanded PCM-on
+
+    sim = PassModeSim().confirmed()
+    assert sim.step(pcm=False, buttons=[(ButtonType.decelCruise, False)]) == S.CONFIRMED
+    assert sim.step(dt_ms=ENGAGE_INTENT_WINDOW_NS // MS + 10, pcm=False) == S.CONFIRMED
+    assert sim.step() == S.FAULT  # stale button evidence
+
+    sim = PassModeSim().engaged()
+    assert sim.step(buttons=[(ButtonType.decelCruise, False)]) == S.OFF
+    assert sim.step(regen_rise=True, pcm=False) == S.CONFIRMED
+    assert sim.step() == S.FAULT  # button events from before the hold never count
+
+  def test_takeover_wins(self):
+    takeovers = ({"brake": True}, {"buttons": [(ButtonType.cancel, True)]}, {"available": False}, {"can_valid": False},
+                 {"enabled": False}, {"controls_allowed": False})
+    for takeover in takeovers:
+      with self.subTest(takeover=takeover):
+        assert PassModeSim().engaged().step(regen_rise=True, **takeover) == S.OFF
+        assert PassModeSim().engaged().step(regen_rise=True, pcm=False, **takeover) == S.OFF
+        assert PassModeSim().confirmed().step(pcm=False, **takeover) == S.OFF
+        sim = PassModeSim().engaged()
+        assert sim.step(pcm=False) == S.ATTRIBUTING
+        assert sim.step(pcm=False, **takeover) == S.OFF
+        sim = PassModeSim().engaged()
+        assert sim.step(regen_rise=True) == S.PENDING
+        assert sim.step(**takeover) == S.OFF and not sim.pm.cancel_request
+
+
+class TestClarityPassModeCan(unittest.TestCase):
+  def clarity(self):
+    CP = clarity_params(clarity_fw())
+    return CP, interfaces[CAR.HONDA_CLARITY](CP), CANPacker(DBC[CAR.HONDA_CLARITY][Bus.pt]), CanBus(CP)
+
+  def test_regen_rise_detection(self):
+    _, CI, packer, CAN = self.clarity()
+    CI.update([])
+    t = 0
+    # (stage samples in one update, expected rise): first sample only seeds, engagement clears are not requests
+    for stages, rise in (([3], False), ([3], False), ([0], False), ([0, 1], True), ([1, 2], True), ([2], False), ([4, 0], True),
+                         ([0], False), ([2, 0], True)):
+      t += 10 * MS
+      msgs = [packer.make_can_msg("GEARBOX_AUTO", CAN.pt, {"REGEN_STAGE_SELECTION": s, "GEAR_SHIFTER": 8}) for s in stages]
+      msgs.append(packer.make_can_msg("POWERTRAIN_DATA", CAN.pt, {"ACC_STATUS": 1}))
+      CI.update([(t, msgs)])
+      with self.subTest(stages=stages):
+        assert CI.CS.pass_mode.regen_rise == rise and CI.CS.pass_mode.now_nanos == t
+
+  def test_controller_hold_all_phases(self):
+    for state in (S.PENDING, S.CONFIRMED, S.ATTRIBUTING, S.FAULT):
+      for phase in range(10):
+        with self.subTest(state=state, phase=phase):
+          CP, CI, _, CAN = self.clarity()
+          parser = CANParser(DBC[CAR.HONDA_CLARITY][Bus.pt], [], CAN.pt)
+          brake, hud, steer = parser.vl["BRAKE_COMMAND"], parser.vl["ACC_HUD"], parser.vl["STEERING_CONTROL"]
+          CC = structs.CarControl()
+          CC.enabled = CC.latActive = CC.longActive = True
+          CC.actuators.accel, CC.actuators.torque = -3.0, 0.5
+          frame = 0
+          for _ in range(40 + phase):  # brake before the hold starts
+            CI.update([])
+            CI.apply(CC.as_reader(), frame * 10 * MS)
+            frame += 1
+          CI.CS.pass_mode.state = state
+          sent = set()
+          for _ in range(10):
+            CI.update([])
+            _, can_sends = CI.apply(CC.as_reader(), frame * 10 * MS)  # carControl still asks for braking
+            updated = parser.update([(frame * 10 * MS, can_sends)])
+            if 0x1FA in updated:
+              sent.add("brake")
+              assert brake["COMPUTER_BRAKE_HYBRID"] == brake["COMPUTER_BRAKE"] == 0
+              assert brake["BRAKE_PUMP_REQUEST_HYBRID"] == brake["COMPUTER_BRAKE_REQUEST"] == brake["BRAKE_LIGHTS"] == 0
+              assert brake["CRUISE_CANCEL_CMD"] == int(state == S.PENDING)
+            if 0x30C in updated:
+              sent.add("hud")
+              assert hud["PCM_GAS"] == hud["PCM_SPEED"] == hud["ACC_ON"] == 0
+            if 0xE4 in updated:
+              assert steer["STEER_TORQUE"] != 0  # lateral continues through the normal gates
+            frame += 1
+          assert sent == {"brake", "hud"}

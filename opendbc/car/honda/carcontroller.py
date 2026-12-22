@@ -115,7 +115,16 @@ class CarController(CarControllerBase):
     hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if hud_control.speedVisible else 255
     pcm_cancel_cmd = CC.cruiseControl.cancel
 
-    if CC.longActive:
+    # Clarity Pass Mode: never command longitudinal motion during a hold, even if an older carControl still asks
+    # for it, and keep requesting the PCM cancel until the PCM acknowledges
+    pass_mode_hold = CS.pass_mode is not None and CS.pass_mode.hold
+    long_active = CC.longActive and not pass_mode_hold
+    if CS.pass_mode is not None:
+      pcm_cancel_cmd = pcm_cancel_cmd or CS.pass_mode.cancel_request
+    if pass_mode_hold:
+      self.braking, self.brake_steady, self.brake_last = False, 0., 0.
+
+    if long_active:
       accel = actuators.accel
       gas, brake = compute_gas_brake(actuators.accel, CS.out.vEgo, self.CP)
     else:
@@ -163,7 +172,7 @@ class CarController(CarControllerBase):
                     0.5]
     # The Honda ODYSSEY seems to have different PCM_ACCEL
     # msgs, is it other cars too?
-    if not CC.longActive:
+    if not long_active:
       pcm_speed = 0.0
       pcm_accel = int(0.0)
     elif self.CP.flags & HondaFlags.NIDEC_ALT_PCM_ACCEL:
@@ -221,7 +230,7 @@ class CarController(CarControllerBase):
     if self.frame % 10 == 0:
       if self.CP.openpilotLongitudinalControl:
         # On Nidec, this also controls longitudinal positive acceleration
-        can_sends.append(hondacan.create_acc_hud(self.packer, self.CAN.pt, self.CP, CC.enabled, pcm_speed, pcm_accel,
+        can_sends.append(hondacan.create_acc_hud(self.packer, self.CAN.pt, self.CP, CC.enabled and not pass_mode_hold, pcm_speed, pcm_accel,
                                                  hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud))
 
       steering_available = CS.out.cruiseState.available and CS.out.vEgo > max(self.params.STEER_GLOBAL_MIN_SPEED, self.CP.minSteerSpeed)

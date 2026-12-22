@@ -5,6 +5,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
+from opendbc.car.honda.pass_mode import PassMode
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
                                                  GearShifter, CarControllerParams
 from opendbc.car.interfaces import CarStateBase
@@ -49,6 +50,10 @@ class CarState(CarStateBase):
     self.dash_speed_seen = False
     self.is_metric = False
     self.v_cruise_factor = 1.
+
+    # Honda Clarity Pass Mode, finalized by card once per cycle
+    self.pass_mode = PassMode() if CP.carFingerprint == CAR.HONDA_CLARITY else None
+    self.regen_stage_prev: float | None = None
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -230,6 +235,15 @@ class CarState(CarStateBase):
       *create_button_events(self.cruise_buttons, prev_cruise_buttons, BUTTONS_DICT),
       *create_button_events(self.cruise_setting, prev_cruise_setting, SETTINGS_BUTTONS_DICT),
     ]
+
+    if self.pass_mode is not None:
+      # every fresh sample counts: the paddle raises the selected regen stage, the PCM clears it on engagement
+      regen_rise = False
+      cp.vl["GEARBOX_AUTO"]  # registers the message regardless of the detected transmission
+      for stage in cp.vl_all["GEARBOX_AUTO"]["REGEN_STAGE_SELECTION"]:
+        regen_rise |= self.regen_stage_prev is not None and stage > self.regen_stage_prev
+        self.regen_stage_prev = stage
+      self.pass_mode.observe(regen_rise, cp.ts_nanos["POWERTRAIN_DATA"]["ACC_STATUS"])
 
     return ret
 
