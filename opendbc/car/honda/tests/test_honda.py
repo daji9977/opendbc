@@ -259,6 +259,42 @@ class TestHondaClarityHybrid(unittest.TestCase):
         else:
           assert all(s[1] == 0 and s[3] == 0 for s in applied)
 
+  def test_gas_releases_longitudinal_same_frame(self):
+    # The panda blocks openpilot brake and PCM speed/gas from the frame it sees the accelerator, a frame or two before
+    # carControl reflects the gas override: the Clarity releases them on that frame, other Nidecs keep upstream behavior
+    for car in (CAR.HONDA_CLARITY, CAR.HONDA_CIVIC):
+      for accel in (-3.0, 1.5):  # brake, PCM speed/gas
+        for cancel in (False, True):
+          with self.subTest(car=car, accel=accel, cancel=cancel):
+            CP = nidec_params(car)
+            CI, CAN, packer = interfaces[car](CP), CanBus(CP), CANPacker(DBC[car][Bus.pt])
+            parser = CANParser(DBC[car][Bus.pt], [], CAN.pt)
+            brake, hud, steer = parser.vl["BRAKE_COMMAND"], parser.vl["ACC_HUD"], parser.vl["STEERING_CONTROL"]
+            CC = structs.CarControl()
+            CC.enabled = CC.latActive = CC.longActive = True  # carControl still asks for longitudinal control
+            CC.cruiseControl.cancel = cancel
+            CC.actuators.accel, CC.actuators.torque = accel, 0.5
+            CI.update([])
+            demand: dict[bool, list[float]] = {False: [], True: []}
+            for frame in range(60):
+              gas, t = frame >= 40, frame * 10_000_000
+              CI.update([(t, [packer.make_can_msg("POWERTRAIN_DATA", CAN.pt, {"PEDAL_GAS": 20 if gas else 0})])])
+              assert CI.CS.out.gasPressed == gas
+              _, can_sends = CI.apply(CC.as_reader(), t)
+              updated = parser.update([(t, can_sends)])
+              if 0x1FA in updated:
+                demand[gas] += [brake[s] for s in ("COMPUTER_BRAKE", "COMPUTER_BRAKE_HYBRID", "BRAKE_PUMP_REQUEST",
+                                                   "BRAKE_PUMP_REQUEST_HYBRID", "COMPUTER_BRAKE_REQUEST")]
+                assert brake["CRUISE_CANCEL_CMD"] == cancel
+              if 0x30C in updated:
+                demand[gas] += [hud["PCM_SPEED"], hud["PCM_GAS"]]
+                assert hud["ACC_ON"] == 1  # still engaged, as in an upstream gas override
+              if 0xE4 in updated and frame > 0:
+                assert steer["STEER_TORQUE"] != 0
+            assert max(demand[False]) > 0
+            # frame 40, the first with the accelerator, sends both a brake command and an ACC_HUD
+            assert (max(demand[True]) == 0) == (car == CAR.HONDA_CLARITY)
+
   def test_release_requires_hybrid_brake_safety(self):
     # Nidec safety limits COMPUTER_BRAKE (bytes 0-1) while the Clarity brakes through COMPUTER_BRAKE_HYBRID (bytes 6-7),
     # so the port must stay passive until the safety mode enforces the hybrid layout (Clarity 1.0 upgrade plan, T020-T022)

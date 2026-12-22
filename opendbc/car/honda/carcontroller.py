@@ -95,6 +95,7 @@ class CarController(CarControllerBase):
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
     self.hybrid_brake = CP.carFingerprint == CAR.HONDA_CLARITY
+    self.gas_guard = CP.carFingerprint == CAR.HONDA_CLARITY
 
     self.braking = False
     self.brake_steady = 0.
@@ -118,7 +119,10 @@ class CarController(CarControllerBase):
     # Clarity Pass Mode: never command longitudinal motion during a hold, even if an older carControl still asks
     # for it, and keep requesting the PCM cancel until the PCM acknowledges
     pass_mode_hold = CS.pass_mode is not None and CS.pass_mode.hold
-    long_active = CC.longActive and not pass_mode_hold
+    # Clarity: the panda blocks brake and PCM speed/gas from the frame it sees the accelerator, a frame or two before
+    # carControl reflects the gas override, so release them on this frame's pedal; lateral and cancel are unaffected
+    gas_override = self.gas_guard and CS.out.gasPressed
+    long_active = CC.longActive and not pass_mode_hold and not gas_override
     if CS.pass_mode is not None:
       pcm_cancel_cmd = pcm_cancel_cmd or CS.pass_mode.cancel_request
     if pass_mode_hold:
