@@ -49,6 +49,21 @@ static uint32_t honda_compute_checksum(const CANPacket_t *msg) {
   return (uint8_t)((8U - checksum) & 0xFU);
 }
 
+// Hybrid Nidec (Clarity) brakes through COMPUTER_BRAKE_HYBRID (bytes 6-7), the others through COMPUTER_BRAKE (bytes 0-1)
+static uint32_t honda_get_brake(const CANPacket_t *msg) {
+  uint32_t brake = GET_BYTES_BE(msg, 0, 2) >> 6;
+  if (safety_setup.honda_nidec_hybrid) {
+    brake = GET_BYTES_BE(msg, 6, 2) >> 6;
+  }
+  return brake;
+}
+
+// Hybrid Nidec Pass Mode: no openpilot longitudinal while the driver has selected a regen level or the PCM is off.
+// Steering keeps its own checks and controls_allowed is not touched.
+static bool honda_long_inhibited(void) {
+  return safety_setup.honda_nidec_hybrid && (safety.honda_regen_selected || !safety.cruise_engaged_prev);
+}
+
 static uint8_t honda_get_counter(const CANPacket_t *msg) {
   uint32_t counter_byte = GET_LEN(msg) - 1U;
   return (msg->data[counter_byte] >> 4U) & 0x3U;
@@ -130,9 +145,14 @@ static void honda_rx_hook(const CANPacket_t *msg) {
     safety.gas_pressed = msg->data[0] != 0U;
   }
 
+  // GEARBOX_AUTO REGEN_STAGE_SELECTION
+  if (safety_setup.honda_nidec_hybrid && msg_matches(msg, 0x1A3U, pt_bus)) {
+    safety.honda_regen_selected = ((msg->data[1] >> 4) & 0x7U) != 0U;
+  }
+
   if (msg_matches(msg, 0x1FAU, 2U)) {
     bool honda_stock_aeb = GET_BIT(msg, 29U);
-    uint32_t honda_stock_brake = GET_BYTES_BE(msg, 0, 2) >> 6;
+    uint32_t honda_stock_brake = honda_get_brake(msg);
 
     // Forward AEB when stock braking is higher than openpilot braking
     // only stop forwarding when AEB event is over
@@ -168,7 +188,8 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
 
     const bool speed_violation = longitudinal_speed_checks((int)pcm_speed, HONDA_NIDEC_LONG_LIMITS);
     const bool gas_violation = longitudinal_gas_checks(pcm_gas, HONDA_NIDEC_LONG_LIMITS);
-    bool violation = speed_violation || gas_violation;
+    const bool inhibited_violation = honda_long_inhibited() && ((pcm_speed != 0U) || (pcm_gas != 0));
+    bool violation = speed_violation || gas_violation || inhibited_violation;
     if (violation) {
       tx = false;
     }
@@ -176,8 +197,15 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
 
   // BRAKE: safety check (nidec)
   if (msg_matches(msg, 0x1FAU, bus_pt)) {
-    safety.honda_brake = GET_BYTES_BE(msg, 0, 2) >> 6;
+    safety.honda_brake = honda_get_brake(msg);
     if (longitudinal_brake_checks((int)safety.honda_brake, HONDA_NIDEC_LONG_LIMITS)) {
+      tx = false;
+    }
+    // the field a hybrid EBCM ignores must stay zero
+    if (safety_setup.honda_nidec_hybrid && ((GET_BYTES_BE(msg, 0, 2) >> 6) != 0U)) {
+      tx = false;
+    }
+    if (honda_long_inhibited() && (safety.honda_brake != 0U)) {
       tx = false;
     }
     if (safety.honda_fwd_brake) {
@@ -277,8 +305,10 @@ static safety_config honda_nidec_init(uint16_t param) {
   };
 
   const uint16_t HONDA_PARAM_NIDEC_ALT = 4;
+  const uint16_t HONDA_PARAM_NIDEC_HYBRID = 32;
 
   safety_setup.honda_hw = HONDA_NIDEC;
+  safety_setup.honda_nidec_hybrid = GET_FLAG(param, HONDA_PARAM_NIDEC_HYBRID);
   safety_setup.honda_alt_brake_msg = false;
   safety_setup.honda_bosch_long = false;
   safety_setup.honda_bosch_radarless = false;
@@ -288,7 +318,16 @@ static safety_config honda_nidec_init(uint16_t param) {
 
   bool enable_nidec_alt = GET_FLAG(param, HONDA_PARAM_NIDEC_ALT);
 
-  if (enable_nidec_alt) {
+  if (safety_setup.honda_nidec_hybrid) {
+    // Clarity: also watch the driver's regen level selection
+    static const RxCheck honda_nidec_hybrid_rx_checks[] = {
+      HONDA_COMMON_RX_CHECKS(0)
+      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
+      {.msg = {{0x1A3, 0, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // GEARBOX_AUTO
+    };
+
+    SET_RX_CHECKS(honda_nidec_hybrid_rx_checks, ret);
+  } else if (enable_nidec_alt) {
     // For Nidecs with main on signal on an alternate msg (missing 0x326)
     static const RxCheck honda_nidec_alt_rx_checks[] = {
       HONDA_COMMON_NO_SCM_FEEDBACK_RX_CHECKS(0)
@@ -383,6 +422,7 @@ static safety_config honda_bosch_init(uint16_t param) {
     HONDA_ALT_BRAKE_ADDR_CHECK(1)
   };
 
+  safety_setup.honda_nidec_hybrid = false;
   safety_setup.honda_hw = HONDA_BOSCH;
   safety_setup.honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
   safety_setup.honda_bosch_canfd = GET_FLAG(param, HONDA_PARAM_BOSCH_CANFD);

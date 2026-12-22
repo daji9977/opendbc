@@ -58,7 +58,7 @@ class TestHondaClarityPlatform(unittest.TestCase):
     assert CP.flags & HondaFlags.NIDEC and CP.flags & HondaFlags.HYBRID and CP.flags & HondaFlags.HAS_ALL_DOOR_STATES
     assert not CP.flags & (HondaFlags.BOSCH | HondaFlags.NIDEC_ALT_SCM_MESSAGES | HondaFlags.NIDEC_ALT_PCM_ACCEL)
     assert CP.transmissionType == structs.CarParams.TransmissionType.automatic
-    assert [(c.safetyModel, c.safetyParam) for c in CP.safetyConfigs] == [(SafetyModel.hondaNidec, 0)]
+    assert [(c.safetyModel, c.safetyParam) for c in CP.safetyConfigs] == [(SafetyModel.hondaNidec, HondaSafetyFlags.NIDEC_HYBRID)]
     assert CP.openpilotLongitudinalControl and CP.pcmCruise
     assert CP.autoResumeSng and CP.minEnableSpeed == -1.
     assert DBC[CAR.HONDA_CLARITY] == {Bus.pt: 'honda_clarity_hybrid_2018_can_generated', Bus.radar: 'acura_ilx_2016_nidec'}
